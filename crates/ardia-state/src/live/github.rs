@@ -275,7 +275,6 @@ pub struct Listing {
     pub review: Vec<String>,
     pub direct: HashSet<String>,
     pub keys: HashMap<String, Option<String>>,
-    pub blocked: Option<LiveError>,
 }
 
 fn ids_of(nodes: &[Value]) -> Vec<String> {
@@ -285,12 +284,11 @@ fn ids_of(nodes: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn search_nodes(response: &Value) -> Vec<Value> {
+fn search_nodes(response: &Value) -> &[Value] {
     response
         .pointer("/data/search/nodes")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .map_or(&[], Vec::as_slice)
 }
 
 pub fn listing_of(authored: &Value, review: &Value, direct: &Value) -> Listing {
@@ -305,37 +303,12 @@ pub fn listing_of(authored: &Value, review: &Value, direct: &Value) -> Listing {
             keys.entry(id.to_owned()).or_insert_with(|| change_key(n));
         }
     }
-    let blocked: Vec<Value> = [authored, review, direct]
-        .iter()
-        .flat_map(|res| blocked_nodes(res))
-        .collect();
     Listing {
-        authored: ids_of(&a),
-        review: ids_of(&r),
-        direct: ids_of(&d).into_iter().collect(),
+        authored: ids_of(a),
+        review: ids_of(r),
+        direct: ids_of(d).into_iter().collect(),
         keys,
-        blocked: blocked_error(&blocked),
     }
-}
-
-pub fn blocked_nodes(response: &Value) -> Vec<Value> {
-    response
-        .get("errors")
-        .and_then(Value::as_array)
-        .map(|errors| {
-            errors
-                .iter()
-                .filter(|e| is_blocked_node(e))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn is_blocked_node(error: &Value) -> bool {
-    let path = error.get("path").and_then(Value::as_array);
-    text(error, "type") == Some("FORBIDDEN")
-        && path.is_some_and(|p| p.len() == 3 && p.get(1).and_then(Value::as_str) == Some("nodes"))
 }
 
 const CLASSIC_PAT_REFUSAL: &str = "forbids access via a personal access token (classic)";
@@ -368,30 +341,36 @@ pub fn blocked_link(message: &str) -> Option<String> {
     Some(message[start..end].trim_end_matches(['.', ',']).to_owned())
 }
 
-pub fn blocked_error(blocked: &[Value]) -> Option<LiveError> {
-    let first = blocked.first()?;
-    let message = |e: &Value| text(e, "message").unwrap_or_default().to_owned();
-    let with_link = |base: &str, provider: &str| match blocked_link(provider) {
-        Some(link) => format!("{base}: {link}"),
-        None => base.to_owned(),
+pub fn listing_warning(errors: &[&Value]) -> Option<LiveError> {
+    let mut blocked = errors
+        .iter()
+        .copied()
+        .filter(|error| text(error, "type") == Some("FORBIDDEN"))
+        .peekable();
+    let Some(&first) = blocked.peek() else {
+        return (!errors.is_empty())
+            .then(|| LiveError::new(LiveErrorKind::Other, "GitHub couldn't answer that request"));
     };
-    let sso = blocked.iter().find(|e| {
-        let m = message(e).to_lowercase();
-        m.contains("saml") || m.contains("single sign-on")
+    let sso = blocked.find_map(|error| {
+        let message = text(error, "message").unwrap_or_default();
+        let lower = message.to_lowercase();
+        (lower.contains("saml") || lower.contains("single sign-on")).then_some(message)
     });
-    Some(match sso {
-        Some(e) => LiveError::new(
+    let (kind, base, provider) = match sso {
+        Some(message) => (
             LiveErrorKind::Sso,
-            with_link(
-                "An organization needs single sign-on for this token",
-                &message(e),
-            ),
+            "An organization needs single sign-on for this token",
+            message,
         ),
-        None => LiveError::new(
+        None => (
             LiveErrorKind::TokenBlocked,
-            with_link("This token can't read some pull requests", &message(first)),
+            "This token can't read some pull requests",
+            text(first, "message").unwrap_or_default(),
         ),
-    })
+    };
+    let message =
+        blocked_link(provider).map_or_else(|| base.to_owned(), |link| format!("{base}: {link}"));
+    Some(LiveError::new(kind, message))
 }
 
 pub fn sectioned(

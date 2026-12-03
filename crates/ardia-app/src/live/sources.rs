@@ -352,6 +352,7 @@ struct RestObservation {
 #[derive(Clone, Debug)]
 struct GithubListing {
     membership: Listing,
+    warning: Option<LiveError>,
     rest_items: HashMap<String, LiveItem>,
     fresh_rest_ids: HashSet<String>,
     reuse_until: i64,
@@ -1339,17 +1340,7 @@ impl GithubClient {
         let at = elapsed_from(now, started);
         let mut reuse_until = at.saturating_add(LIST_SHARED_MS);
         let mut thin: HashMap<String, &RestObservation> = HashMap::new();
-        let mut blocked = Vec::new();
-        for error in &unresolved_errors {
-            if error.get("type").and_then(Value::as_str) == Some("FORBIDDEN") {
-                blocked.push((*error).clone());
-            }
-        }
-        listing.blocked = gh::blocked_error(&blocked).or_else(|| {
-            (!unresolved_errors.is_empty()).then(|| {
-                LiveError::new(LiveErrorKind::Other, "GitHub couldn't answer that request")
-            })
-        });
+        let warning = gh::listing_warning(&unresolved_errors);
 
         for search in GithubSearch::ALL {
             let membership = &mut self.rest_membership[search as usize];
@@ -1390,6 +1381,7 @@ impl GithubClient {
         ardia_telemetry::counts::add("live_github_rest_recovered", fresh.len() as u64);
         Ok(GithubListing {
             membership: listing,
+            warning,
             rest_items: thin
                 .into_iter()
                 .map(|(id, entry)| (id, entry.item.clone()))
@@ -1447,7 +1439,7 @@ impl GithubClient {
             elapsed_from(now, started),
         )?;
         let _guard = github_generation_guard(generation)?;
-        if listing.membership.blocked.as_ref().is_some_and(|warning| {
+        if listing.warning.as_ref().is_some_and(|warning| {
             matches!(
                 warning.kind,
                 LiveErrorKind::TokenBlocked | LiveErrorKind::Sso
@@ -1774,7 +1766,7 @@ impl GithubClient {
     pub fn warning(&self) -> Option<LiveError> {
         self.list
             .as_ref()
-            .and_then(|l| l.membership.blocked.clone())
+            .and_then(|listing| listing.warning.clone())
     }
 
     pub fn viewer(
