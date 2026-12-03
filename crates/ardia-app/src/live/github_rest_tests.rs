@@ -1,8 +1,11 @@
-use super::*;
-use crate::net::stub::{StubTransport, json as reply};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ardia_state::live::github::{SEARCH_AUTHORED, SEARCH_DIRECT, SEARCH_REVIEW};
+
+use super::*;
+use crate::net::stub::{StubTransport, json as reply};
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!(

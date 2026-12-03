@@ -1,4 +1,5 @@
 pub mod oauth;
+mod source_listing;
 pub mod sources;
 
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::net::Transport;
 use crate::secrets::SecretStore;
+use source_listing::SourceListing;
 use sources::{Endpoints, GithubAuth, GithubClient, Net};
 
 pub const CANONICAL_DOC: &str = "live.canonical.json";
@@ -69,13 +71,6 @@ type FetchKey = (LiveSourceId, Option<i64>, String, u64);
 type Fetched = Result<SourceListing, LiveError>;
 type ResolveKey = (LiveSourceId, Option<i64>, Vec<(String, String)>, u64);
 type Resolved = Result<HashMap<String, CompletionState>, LiveError>;
-
-#[derive(Clone, Default)]
-struct SourceListing {
-    items: Vec<LiveItem>,
-    warning: Option<LiveError>,
-    display_only: HashSet<String>,
-}
 
 pub struct LiveHub {
     me: Weak<LiveHub>,
