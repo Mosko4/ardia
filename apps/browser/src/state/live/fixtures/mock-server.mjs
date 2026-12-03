@@ -5,6 +5,8 @@ const port = Number(process.argv[2] ?? 9411);
 const dir = new URL(".", import.meta.url);
 const load = (name) => JSON.parse(readFileSync(new URL(name, dir), "utf8"));
 
+const classicPat = load("github-classic-pat.json");
+let classicPatMode;
 let github;
 let prs;
 let state;
@@ -13,6 +15,7 @@ let detailsError;
 let bitbucketState;
 const log = [];
 function reset() {
+  classicPatMode = null;
   github = load("github.json");
   prs = new Map([...github.data.authored.nodes, ...github.data.review.nodes].map((n) => [n.id, n]));
   state = {};
@@ -44,6 +47,12 @@ createServer(async (req, res) => {
   const p = url.pathname;
 
   if (p === "/mock/reset") return reset(), send(res, 200, { ok: true });
+  if (p === "/mock/github-classic-pat") {
+    const mode = url.searchParams.get("mode");
+    if (mode !== "blocked" && mode !== "recovered") return send(res, 400, { message: "Use blocked or recovered" });
+    classicPatMode = mode;
+    return send(res, 200, { ok: true });
+  }
   if (p === "/mock/log") return send(res, 200, log.slice(-100));
   if (p === "/mock/merge" || p === "/mock/close") {
     const id = url.searchParams.get("id");
@@ -80,6 +89,12 @@ createServer(async (req, res) => {
     return send(res, 200, `<!doctype html><title>Device Activation</title><body style="font:15px -apple-system;padding:40px"><h2>Mock GitHub device activation</h2><p>Code WDJB-MJHT</p>${approved ? "<p id=done>Authorized. You can close this tab.</p>" : `<a id=approve href="?approve=1">Authorize Ardia</a>`}</body>`, "text/html");
   }
   if (p === "/github/login/oauth/access_token") return send(res, 200, approved ? { access_token: "mock-token", token_type: "bearer" } : { error: "authorization_pending" });
+  if (p === "/github/search/issues" && classicPatMode && req.method === "GET") {
+    if (auth !== "Bearer mock-token") return send(res, 401, { message: "Bad credentials" });
+    if (!url.searchParams.get("q")?.includes("author:@me")) return send(res, 400, { message: "Expected authored search" });
+    const page = classicPatMode === "recovered" ? classicPat.rest : { total_count: 0, incomplete_results: false, items: [] };
+    return send(res, 200, page);
+  }
   if (p === "/github/graphql") {
     if (auth !== "Bearer mock-token") return send(res, 401, { message: "Bad credentials" });
     const { query, variables } = JSON.parse(body || "{}");
@@ -98,6 +113,12 @@ createServer(async (req, res) => {
     if (query.includes("LiveFolderGone")) return send(res, 200, { data: { nodes: variables.ids.map((id) => ({ id, state: state[id] ?? "OPEN" })) } });
     if (!query.includes("search(")) return send(res, 200, { data: { viewer: github.data.viewer } });
     const key = variables.q.includes("user-review-requested") ? "direct" : variables.q.includes("review-requested") ? "review" : "authored";
+    if (key === "authored" && classicPatMode) {
+      return send(res, 200, {
+        data: { search: { nodes: [...nodes(key), null] } },
+        errors: classicPat.graphql.errors.map((error) => ({ ...error, path: ["search", "nodes", nodes(key).length] })),
+      });
+    }
     return send(res, 200, { data: { search: { nodes: github.data[key].nodes } } });
   }
 

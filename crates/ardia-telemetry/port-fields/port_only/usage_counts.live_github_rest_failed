@@ -1,0 +1,1 @@
+REST searches that failed, including the initial rate-limit response. Searches held during cooldown are excluded.

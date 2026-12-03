@@ -1,0 +1,39 @@
+{
+  "provenance": "Synthetic replay of the provider response shape in issue #3313",
+  "graphql": {
+    "data": {
+      "search": {
+        "nodes": [
+          { "id": "PR_VISIBLE", "updatedAt": "2026-11-24T08:09:10Z" },
+          null
+        ]
+      }
+    },
+    "errors": [
+      {
+        "type": "FORBIDDEN",
+        "path": ["search", "nodes", 1],
+        "message": "`restricted-org` forbids access via a personal access token (classic). Please use a GitHub App, OAuth App, or a personal access token with fine-grained permissions."
+      }
+    ]
+  },
+  "rest": {
+    "total_count": 1,
+    "incomplete_results": false,
+    "items": [
+      {
+        "node_id": "PR_REST",
+        "number": 27,
+        "title": "REST-only draft",
+        "html_url": "https://github.com/restricted-org/browser/pull/27",
+        "updated_at": "2026-11-24T08:09:10Z",
+        "draft": true,
+        "comments": 3,
+        "state": "open",
+        "user": null,
+        "repository_url": "https://api.github.com/repos/restricted-org/browser",
+        "pull_request": { "merged_at": null }
+      }
+    ]
+  }
+}

@@ -66,9 +66,16 @@ struct FetchRun {
 }
 
 type FetchKey = (LiveSourceId, Option<i64>, String, u64);
-type Fetched = Result<Vec<LiveItem>, LiveError>;
+type Fetched = Result<SourceListing, LiveError>;
 type ResolveKey = (LiveSourceId, Option<i64>, Vec<(String, String)>, u64);
 type Resolved = Result<HashMap<String, CompletionState>, LiveError>;
+
+#[derive(Clone, Default)]
+struct SourceListing {
+    items: Vec<LiveItem>,
+    warning: Option<LiveError>,
+    display_only: HashSet<String>,
+}
 
 pub struct LiveHub {
     me: Weak<LiveHub>,
@@ -374,7 +381,7 @@ impl LiveHub {
         match command {
             LiveCommand::Refresh { folder, manual } => {
                 if manual {
-                    self.update(true, |s| s.unhide(&folder));
+                    self.update(true, |s| s.unhide(&folder, now));
                 }
                 self.ask_refresh(folder, manual);
             }
@@ -792,18 +799,28 @@ impl LiveHub {
         github_gen: u64,
     ) -> (Fetched, bool) {
         let now = now_ms();
-        match source {
+        let result = match source {
             LiveSourceId::Github => {
                 let mut github = self.github.lock();
-                let res = github.fetch_folder_for_gen(
-                    &self.github_auth,
-                    net,
-                    state,
-                    folder,
-                    interactive,
-                    now,
-                    github_gen,
-                );
+                let res = github
+                    .fetch_folder_for_gen(
+                        &self.github_auth,
+                        net,
+                        state,
+                        folder,
+                        interactive,
+                        now,
+                        github_gen,
+                    )
+                    .map(|items| SourceListing {
+                        display_only: items
+                            .iter()
+                            .filter(|item| github.is_retained_rest_item(item))
+                            .map(|item| item.id.clone())
+                            .collect(),
+                        warning: github.warning(),
+                        items,
+                    });
                 let held = github.was_held();
                 let paused = github.paused_until(now_ms()).unwrap_or(0);
                 drop(github);
@@ -811,13 +828,20 @@ impl LiveHub {
                 if auth.generation() == github_gen {
                     self.github_paused_until.store(paused, Ordering::Release);
                 }
-                (res, held)
+                return (res, held);
             }
-            LiveSourceId::Bitbucket => (sources::fetch_bitbucket(net, state, folder), false),
-            LiveSourceId::Notion => (sources::fetch_notion(net, state), false),
-            LiveSourceId::Confluence => (sources::fetch_confluence(net, state), false),
-            LiveSourceId::Gdrive => (sources::fetch_drive(net, state, now), false),
-        }
+            LiveSourceId::Bitbucket => sources::fetch_bitbucket(net, state, folder),
+            LiveSourceId::Notion => sources::fetch_notion(net, state),
+            LiveSourceId::Confluence => sources::fetch_confluence(net, state),
+            LiveSourceId::Gdrive => sources::fetch_drive(net, state, now),
+        };
+        (
+            result.map(|items| SourceListing {
+                items,
+                ..SourceListing::default()
+            }),
+            false,
+        )
     }
 
     fn resolve_gone(
@@ -955,6 +979,8 @@ impl LiveHub {
         });
         let has_github = folder.sources.contains(&LiveSourceId::Github);
         let mut fetched: Vec<LiveItem> = Vec::new();
+        let mut warning = None;
+        let mut display_only = HashSet::new();
         let mut failed: Vec<(LiveSourceId, LiveError)> = Vec::new();
         for (source, source_gen) in &source_gens {
             let fetch_run = FetchRun {
@@ -964,7 +990,13 @@ impl LiveHub {
                 source_gen: *source_gen,
             };
             match self.fetch_source(&net, &before, *source, &folder, fetch_run) {
-                Ok(items) => fetched.extend(items),
+                Ok(listing) => {
+                    fetched.extend(listing.items);
+                    display_only.extend(listing.display_only);
+                    if let Some(error) = listing.warning {
+                        warning = Some((*source, error));
+                    }
+                }
                 Err(error) => failed.push((*source, error)),
             }
         }
@@ -1000,9 +1032,12 @@ impl LiveHub {
         };
         let repo_shown = |s: &LiveState, it: &LiveItem| {
             repo_key(it).is_none_or(|repo| {
-                !s.folders
-                    .get(folder_id)
-                    .is_some_and(|f| f.hidden_repos.contains(&repo))
+                !s.folders.get(folder_id).is_some_and(|f| {
+                    f.hidden_repos.contains(&repo)
+                        || (display_only.contains(&it.id)
+                            && !f.show_new_repos
+                            && !f.shown_repos.contains(&repo))
+                })
             })
         };
         let ids: HashSet<&str> = fetched.iter().map(|it| it.id.as_str()).collect();
@@ -1024,6 +1059,7 @@ impl LiveHub {
                     && !animating.contains(&it.id)
                     && folder.sources.contains(&it.source)
                     && !from_failed(it)
+                    && !it.is_github_rest()
                     && listed_by_filters(it)
                     && repo_shown(&landed, it)
             })
@@ -1058,17 +1094,9 @@ impl LiveHub {
                 }
             }
         }
+        let landed_at = now_ms();
+        fetched.retain(|it| it.github_rest_fresh(landed_at));
         let fetched_ids: HashSet<String> = fetched.iter().map(|it| it.id.clone()).collect();
-        let warning = if failed.is_empty() {
-            folder
-                .sources
-                .contains(&LiveSourceId::Github)
-                .then(|| self.github.lock().warning())
-                .flatten()
-                .map(|w| (LiveSourceId::Github, w))
-        } else {
-            None
-        };
         let leaving = {
             let auth = has_github.then(|| self.github_auth.lock());
             if auth
@@ -1114,7 +1142,12 @@ impl LiveHub {
                 return;
             }
             let s = Arc::make_mut(&mut guard);
-            s.hide_new_repos(folder_id, &fetched);
+            let github_succeeded = has_github
+                && !failed
+                    .iter()
+                    .any(|(source, _)| *source == LiveSourceId::Github);
+            s.reconcile_hidden_github_rest(folder_id, &fetched_ids, github_succeeded, landed_at);
+            s.hide_new_repos(folder_id, &fetched, &display_only);
             let prev = s.items.get(folder_id).cloned().unwrap_or_default();
             let animating: HashSet<String> = s
                 .completing
@@ -1128,14 +1161,16 @@ impl LiveHub {
                 .filter(|it| repo_shown(s, it))
                 .cloned()
                 .collect();
-            next.extend(
-                prev.iter()
-                    .filter(|it| {
-                        (from_failed(it) || unresolved.contains(&it.id))
-                            && !animating.contains(&it.id)
-                    })
-                    .cloned(),
-            );
+            for it in prev.iter().filter(|it| {
+                (from_failed(it) || unresolved.contains(&it.id))
+                    && it.github_rest_fresh(landed_at)
+                    && !animating.contains(&it.id)
+            }) {
+                if it.is_github_rest() {
+                    display_only.insert(it.id.clone());
+                }
+                next.push(it.clone());
+            }
             let had_failure = !failed.is_empty() || !resolve_failed.is_empty();
             let leaving = if let Some((source, error)) = failed.first()
                 && failed.len() == folder.sources.len()
@@ -1159,14 +1194,8 @@ impl LiveHub {
                     .copied()
                     .filter(|id| !failed.iter().any(|(s, _)| s == id))
                     .collect();
-                let leaving = s.apply_fetch(
-                    folder_id,
-                    next,
-                    &gone,
-                    now_ms(),
-                    &HashSet::new(),
-                    &succeeded,
-                );
+                let leaving =
+                    s.apply_fetch(folder_id, next, &gone, now_ms(), &display_only, &succeeded);
                 if let Some((source, error)) = failed
                     .first()
                     .or(resolve_failed.first())
@@ -1251,7 +1280,11 @@ impl LiveHub {
             return;
         };
         let live = self.snapshot();
-        let Some(item) = live.folder_item(folder, item_id).cloned() else {
+        let Some(item) = live
+            .folder_item(folder, item_id)
+            .filter(|item| item.github_rest_fresh(now_ms()))
+            .cloned()
+        else {
             return;
         };
         self.update(true, |s| {

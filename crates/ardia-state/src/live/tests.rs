@@ -53,6 +53,7 @@ fn pr(id: &str, repo: &str, head: &str, base: &str, number: u64) -> LiveItem {
             deletions: 0,
             changed_files: 0,
             stack: None,
+            github_rest_expires_at: None,
         }),
         ..item(id, LiveSourceId::Github)
     }
@@ -146,6 +147,80 @@ fn apply_fetch_marks_unread_after_the_first_fetch_and_completes_gone_items() {
 }
 
 #[test]
+fn missing_rest_row_stays_hidden_until_the_user_unhides_it() {
+    let mut s = LiveState::default();
+    let f = s.create_folder("f".into(), "default", LiveFolderKind::PullRequests, None, 1);
+    let mut row = pr("github:PR_1", "acme/one", "", "", 1);
+    row.pr.as_mut().unwrap().github_rest_expires_at = Some(120_000);
+    s.hide_items(&f, vec![row.clone()]);
+    s.reconcile_hidden_github_rest(&f, &HashSet::new(), true, 20_000);
+    assert_eq!(s.hidden[&f][0].id, "github:PR_1");
+    assert!(!s.hidden[&f][0].github_rest_fresh(20_000));
+
+    let mut omitted = LiveState::from_saved(s.saved(), 20_001);
+    omitted.unhide(&f, 20_001);
+    assert!(omitted.items.get(&f).is_none_or(Vec::is_empty));
+
+    let mut recovered = LiveState::from_saved(s.saved(), 20_001);
+    recovered.apply_fetch(
+        &f,
+        vec![row],
+        &HashMap::new(),
+        20_002,
+        &HashSet::new(),
+        &HashSet::from([LiveSourceId::Github]),
+    );
+    assert!(recovered.items.get(&f).is_none_or(Vec::is_empty));
+    assert!(recovered.hidden[&f][0].github_rest_fresh(20_002));
+    recovered.unhide(&f, 20_003);
+    assert_eq!(recovered.items[&f][0].id, "github:PR_1");
+}
+
+#[test]
+fn retained_rest_rows_do_not_mark_unread_or_discover_repositories() {
+    let mut s = LiveState::default();
+    let f = s.create_folder("f".into(), "default", LiveFolderKind::PullRequests, None, 1);
+    let sources = HashSet::from([LiveSourceId::Github]);
+    s.apply_fetch(&f, vec![], &HashMap::new(), 10, &HashSet::new(), &sources);
+    let mut row = pr("github:PR_1", "acme/one", "", "", 1);
+    row.pr.as_mut().unwrap().github_rest_expires_at = Some(120_000);
+    let display_only = HashSet::from([row.id.clone()]);
+    s.apply_fetch(
+        &f,
+        vec![row.clone()],
+        &HashMap::new(),
+        20,
+        &display_only,
+        &sources,
+    );
+    assert_eq!(s.items[&f][0].id, "github:PR_1");
+    assert!(s.known[&f].is_empty());
+    assert!(s.unread[&f].is_empty());
+    s.apply_fetch(
+        &f,
+        vec![row.clone()],
+        &HashMap::new(),
+        30,
+        &HashSet::new(),
+        &sources,
+    );
+    assert_eq!(s.unread[&f], ["github:PR_1"]);
+
+    let other = s.create_folder(
+        "other".into(),
+        "default",
+        LiveFolderKind::PullRequests,
+        None,
+        1,
+    );
+    s.set_show_new_repos(&other, false);
+    s.hide_new_repos(&other, std::slice::from_ref(&row), &display_only);
+    assert!(s.folders[&other].hidden_repos.is_empty());
+    s.hide_new_repos(&other, &[row], &HashSet::new());
+    assert_eq!(s.folders[&other].hidden_repos, ["github:acme/one"]);
+}
+
+#[test]
 fn hiding_unhiding_and_repo_filters() {
     let mut s = LiveState::default();
     let f = s.create_folder("lf".into(), "p", LiveFolderKind::PullRequests, None, 0);
@@ -154,7 +229,7 @@ fn hiding_unhiding_and_repo_filters() {
     s.items.insert(f.clone(), vec![a.clone(), b]);
     s.hide_items(&f, vec![a]);
     assert_eq!(s.items[&f].len(), 1);
-    s.unhide(&f);
+    s.unhide(&f, 0);
     assert_eq!(s.items[&f].len(), 2);
     s.set_repo_hidden(&f, "github:acme/two", true);
     assert_eq!(s.items[&f].len(), 1);
@@ -164,7 +239,11 @@ fn hiding_unhiding_and_repo_filters() {
         vec!["github:acme/one".to_owned(), "github:acme/two".to_owned()]
     );
     s.set_show_new_repos(&f, false);
-    s.hide_new_repos(&f, &[pr("c", "acme/three", "z", "main", 3)]);
+    s.hide_new_repos(
+        &f,
+        &[pr("c", "acme/three", "z", "main", 3)],
+        &HashSet::new(),
+    );
     assert!(
         s.folders[&f]
             .hidden_repos

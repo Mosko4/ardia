@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ardia_state::live::documents::{
     CONFLUENCE_CQL, DRIVE_QUERY, map_bitbucket, map_confluence, map_drive, map_notion,
@@ -8,8 +8,8 @@ use ardia_state::live::github::{
     self as gh, DETAILS_PAGE, Listing, SEARCH_AUTHORED, SEARCH_DIRECT, SEARCH_REVIEW,
 };
 use ardia_state::live::{
-    CompletionState, LiveAccount, LiveError, LiveErrorKind, LiveFolder, LiveItem, LiveSourceId,
-    LiveState, PullRequestSection,
+    CompletionState, GITHUB_REST_MEMBERSHIP_MS, LiveAccount, LiveError, LiveErrorKind, LiveFolder,
+    LiveItem, LiveSourceId, LiveState, PullRequestSection,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -115,6 +115,13 @@ impl Endpoints {
 
     pub fn github_graphql(&self) -> String {
         self.pick("/github/graphql", "https://api.github.com/graphql")
+    }
+
+    fn github_rest_search(&self) -> String {
+        self.pick(
+            "/github/search/issues",
+            "https://api.github.com/search/issues",
+        )
     }
 
     pub fn github_web(&self) -> String {
@@ -330,6 +337,45 @@ struct Detail {
     item: Option<LiveItem>,
 }
 
+#[derive(Clone, Copy)]
+enum GraphqlQuery<'a> {
+    Listing(&'a str),
+    Other(&'a str),
+}
+
+#[derive(Clone, Debug)]
+struct RestObservation {
+    at: i64,
+    item: LiveItem,
+}
+
+#[derive(Clone, Debug)]
+struct GithubListing {
+    membership: Listing,
+    rest_items: HashMap<String, LiveItem>,
+    fresh_rest_ids: HashSet<String>,
+    reuse_until: i64,
+}
+
+#[derive(Clone, Copy)]
+enum GithubSearch {
+    Authored,
+    Review,
+    Direct,
+}
+
+impl GithubSearch {
+    const ALL: [Self; 3] = [Self::Authored, Self::Review, Self::Direct];
+
+    fn qualifiers(self) -> &'static str {
+        match self {
+            Self::Authored => SEARCH_AUTHORED,
+            Self::Review => SEARCH_REVIEW,
+            Self::Direct => SEARCH_DIRECT,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingGithubSave {
     tokens: GithubTokens,
@@ -391,8 +437,11 @@ impl GithubAuth {
 pub struct GithubClient {
     token: Option<String>,
     generation: u64,
-    list: Option<(i64, Listing)>,
+    list: Option<GithubListing>,
     details: HashMap<String, Detail>,
+    rest_membership: [HashMap<String, RestObservation>; 3],
+    rest_pause: Option<Pause>,
+    rest_quota_until: Option<i64>,
     quota: Option<Quota>,
     pause: Option<Pause>,
     oauth_pause: Option<Pause>,
@@ -538,7 +587,7 @@ fn parse_http_date(text: &str, now: i64) -> Option<i64> {
         .find(|&ts| ts <= cutoff)
 }
 
-pub fn retry_at_from(reply: &Reply, now: i64) -> Option<i64> {
+fn retry_after_at(reply: &Reply, now: i64) -> Option<i64> {
     if let Some(raw) = reply.header("retry-after").map(str::trim) {
         if let Some(seconds) = raw.parse::<i64>().ok().filter(|&s| s > 0) {
             let delay = seconds
@@ -550,6 +599,10 @@ pub fn retry_at_from(reply: &Reply, now: i64) -> Option<i64> {
             return Some(date.min(now.saturating_add(MAX_RETRY_AFTER_MS)));
         }
     }
+    None
+}
+
+fn quota_reset_at(reply: &Reply, now: i64) -> Option<i64> {
     reply
         .header("x-ratelimit-reset")
         .map(str::trim)
@@ -557,6 +610,113 @@ pub fn retry_at_from(reply: &Reply, now: i64) -> Option<i64> {
         .and_then(|r| r.checked_mul(1000))
         .filter(|&r| r > now)
         .map(|r| r.min(now.saturating_add(MAX_RETRY_AFTER_MS)))
+}
+
+pub fn retry_at_from(reply: &Reply, now: i64) -> Option<i64> {
+    retry_after_at(reply, now).or_else(|| quota_reset_at(reply, now))
+}
+
+fn github_generation_guard(
+    stored: Option<(&Mutex<GithubAuth>, u64)>,
+) -> Result<Option<parking_lot::MutexGuard<'_, GithubAuth>>, LiveError> {
+    let Some((auth, generation)) = stored else {
+        return Ok(None);
+    };
+    let guard = auth.lock();
+    if guard.generation() != generation {
+        return Err(LiveError::new(LiveErrorKind::SignedOut, "Not signed in"));
+    }
+    Ok(Some(guard))
+}
+
+fn graphql_errors(response: &Value) -> &[Value] {
+    response
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+struct RestPage {
+    complete: bool,
+    open: Vec<(String, RestObservation)>,
+    closed: HashSet<String>,
+}
+
+impl RestPage {
+    fn from_reply(reply: &Reply, at: i64) -> Option<Self> {
+        if reply.status != 200 {
+            return None;
+        }
+        let response = reply.json()?;
+        let items = response.get("items")?.as_array()?;
+        let reported_complete = response.get("incomplete_results").and_then(Value::as_bool)
+            == Some(false)
+            && response
+                .get("total_count")
+                .and_then(Value::as_u64)
+                .is_some_and(|total| total <= items.len() as u64);
+        let more_in_link = reply.header("link").is_some_and(|link| {
+            link.split('>')
+                .skip(1)
+                .filter_map(|tail| tail.split('<').next())
+                .flat_map(|params| params.split(';').skip(1))
+                .filter_map(|param| param.split_once('='))
+                .any(|(name, value)| {
+                    name.trim() == "rel"
+                        && value
+                            .trim()
+                            .trim_end_matches(',')
+                            .trim_end()
+                            .trim_matches('"')
+                            .split_ascii_whitespace()
+                            .any(|rel| rel == "next")
+                })
+        });
+        let partial_sso = reply.header("x-github-sso").is_some();
+        let complete = reported_complete && !more_in_link && !partial_sso;
+        let mut closed = HashSet::new();
+        let mut open = Vec::new();
+        for raw in items {
+            let Some(id) = raw
+                .get("node_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if raw.get("state").and_then(Value::as_str) == Some("closed")
+                && raw.get("pull_request").is_some_and(Value::is_object)
+            {
+                closed.insert(id.to_owned());
+            } else if let Some(mut item) = gh::rest_pr_item(raw)
+                && let Some(pr) = item.pr.as_mut()
+            {
+                pr.github_rest_expires_at = Some(at.saturating_add(GITHUB_REST_MEMBERSHIP_MS));
+                open.push((id.to_owned(), RestObservation { at, item }));
+            }
+        }
+        Some(Self {
+            complete,
+            open,
+            closed,
+        })
+    }
+
+    fn confirms_org(&self, org: &str, closed: &HashSet<String>) -> bool {
+        self.complete
+            && self
+                .open
+                .iter()
+                .filter(|(id, _)| !closed.contains(id))
+                .any(|(_, observed)| {
+                    observed
+                        .item
+                        .pr
+                        .as_ref()
+                        .and_then(|pr| pr.repo.split_once('/'))
+                        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(org))
+                })
+    }
 }
 
 impl GithubClient {
@@ -866,6 +1026,7 @@ impl GithubClient {
         let (generation, mut tokens) = {
             let mut guard = auth.lock();
             let generation = guard.generation;
+            self.sync_generation(generation);
             if expected_gen.is_some_and(|want| generation != want) {
                 return Err(LiveError::new(LiveErrorKind::SignedOut, "Not signed in"));
             }
@@ -875,7 +1036,6 @@ impl GithubClient {
             };
             (generation, tokens)
         };
-        self.sync_generation(generation);
         if !interactive && self.oauth_pause.is_some_and(|p| p.retry_at > now) {
             self.last_held = true;
             return Err(LiveError::new(
@@ -918,7 +1078,7 @@ impl GithubClient {
         stored_gen: Option<(&Mutex<GithubAuth>, u64)>,
         interactive: bool,
         now: i64,
-        query: &str,
+        query: GraphqlQuery<'_>,
         variables: &Value,
     ) -> Result<Value, (LiveError, Option<u16>)> {
         let started = std::time::Instant::now();
@@ -934,6 +1094,10 @@ impl GithubClient {
             ));
         }
         let token = self.token.clone().unwrap_or_default();
+        let (query, listing) = match query {
+            GraphqlQuery::Listing(query) => (query, true),
+            GraphqlQuery::Other(query) => (query, false),
+        };
         let body = json!({ "query": query, "variables": variables })
             .to_string()
             .into_bytes();
@@ -988,11 +1152,13 @@ impl GithubClient {
         if self.pause.is_some_and(|p| p.retry_at <= at) {
             self.pause = None;
         }
-        let has_error = json
-            .get("errors")
-            .and_then(Value::as_array)
-            .is_some_and(|e| !e.is_empty());
-        if has_error && json.get("data").is_none_or(Value::is_null) {
+        let errors = graphql_errors(&json);
+        let preserve = listing
+            && status == 200
+            && errors
+                .iter()
+                .any(|error| gh::classic_pat_refusal(error).is_some());
+        if !errors.is_empty() && json.get("data").is_none_or(Value::is_null) && !preserve {
             return Err((
                 LiveError::new(LiveErrorKind::Other, "GitHub couldn't answer that request"),
                 Some(status),
@@ -1007,7 +1173,7 @@ impl GithubClient {
         stored: Option<(&Mutex<GithubAuth>, &LiveState, u64)>,
         interactive: bool,
         now: i64,
-        query: &str,
+        query: GraphqlQuery<'_>,
         variables: Value,
     ) -> Result<Value, LiveError> {
         let stored_gen = stored.map(|(auth, _, generation)| (auth, generation));
@@ -1049,51 +1215,249 @@ impl GithubClient {
         }
     }
 
+    fn read_rest_search(
+        &mut self,
+        net: &Net,
+        stored: Option<(&Mutex<GithubAuth>, u64)>,
+        search: GithubSearch,
+        now: i64,
+        sent: &mut bool,
+    ) -> Result<Option<RestPage>, LiveError> {
+        if self.rest_pause.is_some_and(|pause| pause.retry_at > now)
+            || self.rest_quota_until.is_some_and(|reset| reset > now)
+        {
+            return Ok(None);
+        }
+
+        let qualifiers = search
+            .qualifiers()
+            .strip_suffix(" sort:updated-desc")
+            .unwrap_or(search.qualifiers());
+        let url = format!(
+            "{}?q={}&sort=updated&order=desc&per_page=100",
+            net.endpoints.github_rest_search(),
+            encode(qualifiers)
+        );
+        let headers = [
+            (
+                "Authorization",
+                bearer(self.token.as_deref().unwrap_or_default()),
+            ),
+            ("Accept", "application/vnd.github+json".to_owned()),
+        ];
+        drop(github_generation_guard(stored)?);
+        if !*sent {
+            ardia_telemetry::counts::count("live_github_rest_fallbacks");
+            *sent = true;
+        }
+        let started = std::time::Instant::now();
+        let reply = net.transport.send("GET", &url, &headers, None).ok();
+        let at = elapsed_from(now, started);
+        let page = reply
+            .as_ref()
+            .and_then(|reply| RestPage::from_reply(reply, at));
+        if page.is_none() {
+            ardia_telemetry::counts::count("live_github_rest_failed");
+        }
+
+        let _guard = github_generation_guard(stored)?;
+        if let Some(reply) = reply.as_ref() {
+            let retry_after = retry_after_at(reply, at);
+            let quota_exhausted = reply.header("x-ratelimit-remaining").map(str::trim) == Some("0");
+            self.rest_quota_until = quota_exhausted.then(|| quota_reset_at(reply, at)).flatten();
+            if page.is_some() {
+                self.rest_pause = None;
+            }
+            if retry_after.is_some()
+                || (quota_exhausted && self.rest_quota_until.is_none())
+                || (page.is_none() && is_rate_limit_reply(reply, true))
+            {
+                self.rest_pause = Some(Self::next_pause(
+                    self.rest_pause,
+                    retry_after.max(self.rest_quota_until),
+                    at,
+                ));
+            }
+        }
+        Ok(page)
+    }
+
+    fn rest_listing(
+        &mut self,
+        net: &Net,
+        stored: Option<(&Mutex<GithubAuth>, u64)>,
+        responses: &[Value; 3],
+        now: i64,
+    ) -> Result<GithubListing, LiveError> {
+        let started = std::time::Instant::now();
+        let mut listing = gh::listing_of(&responses[0], &responses[1], &responses[2]);
+        let mut sent = false;
+        let mut closed = HashSet::new();
+        let mut pages = [None, None, None];
+        for (search, response) in GithubSearch::ALL.into_iter().zip(responses) {
+            let errors = graphql_errors(response);
+            let page = if errors
+                .iter()
+                .any(|error| gh::classic_pat_refusal(error).is_some())
+            {
+                self.read_rest_search(net, stored, search, elapsed_from(now, started), &mut sent)?
+            } else {
+                None
+            };
+            if let Some(page) = &page {
+                closed.extend(page.closed.iter().cloned());
+            }
+            pages[search as usize] = page;
+        }
+
+        let _guard = github_generation_guard(stored)?;
+        let mut fresh = HashSet::new();
+        let mut unresolved_errors = Vec::new();
+        for ((search, response), page) in GithubSearch::ALL.into_iter().zip(responses).zip(pages) {
+            let errors = graphql_errors(response);
+            if let Some(page) = page {
+                unresolved_errors.extend(errors.iter().filter(|error| {
+                    !gh::classic_pat_refusal(error)
+                        .and_then(gh::classic_pat_org)
+                        .is_some_and(|org| page.confirms_org(org, &closed))
+                }));
+                let membership = &mut self.rest_membership[search as usize];
+                if page.complete {
+                    membership.clear();
+                }
+                for (id, observation) in
+                    page.open.into_iter().filter(|(id, _)| !closed.contains(id))
+                {
+                    fresh.insert(id.clone());
+                    membership.insert(id, observation);
+                }
+            } else {
+                unresolved_errors.extend(errors);
+            }
+        }
+
+        let at = elapsed_from(now, started);
+        let mut reuse_until = at.saturating_add(LIST_SHARED_MS);
+        let mut thin: HashMap<String, &RestObservation> = HashMap::new();
+        let mut blocked = Vec::new();
+        for error in &unresolved_errors {
+            if error.get("type").and_then(Value::as_str) == Some("FORBIDDEN") {
+                blocked.push((*error).clone());
+            }
+        }
+        listing.blocked = gh::blocked_error(&blocked).or_else(|| {
+            (!unresolved_errors.is_empty()).then(|| {
+                LiveError::new(LiveErrorKind::Other, "GitHub couldn't answer that request")
+            })
+        });
+
+        for search in GithubSearch::ALL {
+            let membership = &mut self.rest_membership[search as usize];
+            membership.retain(|id, observed| {
+                !closed.contains(id) && observed.at.saturating_add(GITHUB_REST_MEMBERSHIP_MS) > at
+            });
+            let mut rows: Vec<_> = membership.iter().collect();
+            rows.sort_unstable_by(|(a_id, a), (b_id, b)| {
+                b.item
+                    .updated_at
+                    .cmp(&a.item.updated_at)
+                    .then(a_id.cmp(b_id))
+            });
+            for (id, observed) in rows {
+                reuse_until =
+                    reuse_until.min(observed.at.saturating_add(GITHUB_REST_MEMBERSHIP_MS));
+                let section = match search {
+                    GithubSearch::Authored => &mut listing.authored,
+                    GithubSearch::Review | GithubSearch::Direct => &mut listing.review,
+                };
+                if !section.contains(id) {
+                    section.push(id.clone());
+                }
+                if matches!(search, GithubSearch::Direct) {
+                    listing.direct.insert(id.clone());
+                }
+                if !listing.keys.contains_key(id) {
+                    let current = thin.entry(id.clone()).or_insert(observed);
+                    if (observed.at, observed.item.updated_at)
+                        > (current.at, current.item.updated_at)
+                    {
+                        *current = observed;
+                    }
+                }
+            }
+        }
+        fresh.retain(|id| thin.contains_key(id));
+        ardia_telemetry::counts::add("live_github_rest_recovered", fresh.len() as u64);
+        Ok(GithubListing {
+            membership: listing,
+            rest_items: thin
+                .into_iter()
+                .map(|(id, entry)| (id, entry.item.clone()))
+                .collect(),
+            fresh_rest_ids: fresh,
+            reuse_until,
+        })
+    }
+
     fn listing(
         &mut self,
         net: &Net,
         stored: Option<(&Mutex<GithubAuth>, &LiveState, u64)>,
         interactive: bool,
         now: i64,
-    ) -> Result<Listing, LiveError> {
+    ) -> Result<GithubListing, LiveError> {
+        let generation = stored.map(|(auth, _, generation)| (auth, generation));
+        drop(github_generation_guard(generation)?);
         let started = std::time::Instant::now();
-        if let Some((at, listing)) = &self.list
+        if let Some(listing) = &self.list
             && !interactive
-            && now - at < LIST_SHARED_MS
+            && now < listing.reuse_until
         {
             return Ok(listing.clone());
         }
-        let search = gh::search_query();
-        let authored = self.graphql(
+        let search_query = gh::search_query();
+        let mut search = |search: GithubSearch, query: &str| -> Result<Value, LiveError> {
+            let response = self.graphql(
+                net,
+                stored,
+                interactive,
+                elapsed_from(now, started),
+                GraphqlQuery::Listing(query),
+                json!({ "q": search.qualifiers() }),
+            )?;
+            let membership = &mut self.rest_membership[search as usize];
+            if !membership.is_empty()
+                && !graphql_errors(&response)
+                    .iter()
+                    .any(|error| gh::classic_pat_refusal(error).is_some())
+            {
+                let _guard = github_generation_guard(generation)?;
+                membership.clear();
+                self.list = None;
+            }
+            Ok(response)
+        };
+        let authored = search(GithubSearch::Authored, &search_query)?;
+        let review = search(GithubSearch::Review, &search_query)?;
+        let direct = search(GithubSearch::Direct, &gh::direct_query())?;
+        let listing = self.rest_listing(
             net,
-            stored,
-            interactive,
+            generation,
+            &[authored, review, direct],
             elapsed_from(now, started),
-            &search,
-            json!({ "q": SEARCH_AUTHORED }),
         )?;
-        let review = self.graphql(
-            net,
-            stored,
-            interactive,
-            elapsed_from(now, started),
-            &search,
-            json!({ "q": SEARCH_REVIEW }),
-        )?;
-        let direct = self.graphql(
-            net,
-            stored,
-            interactive,
-            elapsed_from(now, started),
-            &gh::direct_query(),
-            json!({ "q": SEARCH_DIRECT }),
-        )?;
-        let listing = gh::listing_of(&authored, &review, &direct);
-        if listing.blocked.is_some() {
+        let _guard = github_generation_guard(generation)?;
+        if listing.membership.blocked.as_ref().is_some_and(|warning| {
+            matches!(
+                warning.kind,
+                LiveErrorKind::TokenBlocked | LiveErrorKind::Sso
+            )
+        }) {
             ardia_telemetry::counts::count("live_github_blocked_listings");
         }
-        self.details.retain(|id, _| listing.keys.contains_key(id));
-        self.list = Some((elapsed_from(now, started), listing.clone()));
+        self.details
+            .retain(|id, _| listing.membership.keys.contains_key(id));
+        self.list = Some(listing.clone());
         Ok(listing)
     }
 
@@ -1148,7 +1512,7 @@ impl GithubClient {
                     stored,
                     interactive,
                     elapsed_from(now, started),
-                    &gh::details_query(),
+                    GraphqlQuery::Other(&gh::details_query()),
                     json!({ "ids": ids }),
                 )?;
                 gh::detail_nodes(&ids, &response)
@@ -1226,13 +1590,19 @@ impl GithubClient {
         let (token, generation) =
             self.active_token(auth, net, state, interactive, now, expected_gen)?;
         self.token = Some(token);
-        self.fetch_folder_inner(
+        let result = self.fetch_folder_inner(
             net,
             Some((auth, state, generation)),
             folder,
             interactive,
             elapsed_from(now, started),
-        )
+        );
+        let guard = auth.lock();
+        if guard.generation() != generation {
+            self.sync_generation(guard.generation());
+            return Err(LiveError::new(LiveErrorKind::SignedOut, "Not signed in"));
+        }
+        result
     }
 
     pub fn fetch_folder(
@@ -1258,23 +1628,37 @@ impl GithubClient {
         let started = std::time::Instant::now();
         let listing = self.listing(net, stored, interactive, now)?;
         let wanted = gh::sectioned(
-            &listing,
+            &listing.membership,
             folder.filters.authored,
             folder.filters.review_requests,
         );
-        let ids: Vec<String> = wanted.iter().map(|(id, _)| id.clone()).collect();
+        let ids: Vec<String> = wanted
+            .iter()
+            .filter(|(id, _)| listing.membership.keys.contains_key(id))
+            .map(|(id, _)| id.clone())
+            .collect();
         self.ensure_details(
             net,
             stored,
             interactive,
             elapsed_from(now, started),
-            &listing,
+            &listing.membership,
             &ids,
         )?;
+        let _guard =
+            github_generation_guard(stored.map(|(auth, _, generation)| (auth, generation)))?;
+        let at = elapsed_from(now, started);
         let items: Vec<LiveItem> = wanted
             .into_iter()
             .filter_map(|(id, section)| {
-                let mut item = self.details.get(&id)?.item.clone()?;
+                let mut item = if let Some(item) = listing.rest_items.get(&id) {
+                    if !item.github_rest_fresh(at) {
+                        return None;
+                    }
+                    item.clone()
+                } else {
+                    self.details.get(&id)?.item.clone()?
+                };
                 item.section = Some(section);
                 Some(item)
             })
@@ -1329,7 +1713,7 @@ impl GithubClient {
     ) -> Result<HashMap<String, CompletionState>, LiveError> {
         let by_id: HashMap<String, &LiveItem> = items
             .iter()
-            .filter(|it| it.source == LiveSourceId::Github)
+            .filter(|it| it.source == LiveSourceId::Github && !it.is_github_rest())
             .filter_map(|it| Some((it.id.strip_prefix("github:")?.to_owned(), it)))
             .collect();
         if by_id.is_empty() {
@@ -1341,7 +1725,7 @@ impl GithubClient {
             stored,
             interactive,
             now,
-            gh::STATE_QUERY,
+            GraphqlQuery::Other(gh::STATE_QUERY),
             json!({ "ids": ids }),
         )?;
         let mut out = HashMap::new();
@@ -1378,8 +1762,19 @@ impl GithubClient {
         Ok(out)
     }
 
+    pub fn is_retained_rest_item(&self, item: &LiveItem) -> bool {
+        item.is_github_rest()
+            && self.list.as_ref().is_none_or(|listing| {
+                item.id
+                    .strip_prefix("github:")
+                    .is_none_or(|id| !listing.fresh_rest_ids.contains(id))
+            })
+    }
+
     pub fn warning(&self) -> Option<LiveError> {
-        self.list.as_ref().and_then(|(_, l)| l.blocked.clone())
+        self.list
+            .as_ref()
+            .and_then(|l| l.membership.blocked.clone())
     }
 
     pub fn viewer(
@@ -1389,7 +1784,14 @@ impl GithubClient {
         now: i64,
     ) -> Result<Option<Viewer>, LiveError> {
         self.adopt(token);
-        let json = self.graphql(net, None, true, now, gh::VIEWER_QUERY, json!({}))?;
+        let json = self.graphql(
+            net,
+            None,
+            true,
+            now,
+            GraphqlQuery::Other(gh::VIEWER_QUERY),
+            json!({}),
+        )?;
         Ok(json.pointer("/data/viewer").and_then(|v| {
             Some((
                 v.get("login")?.as_str()?.to_owned(),
@@ -2140,3 +2542,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "github_rest_tests.rs"]
+mod github_rest_tests;

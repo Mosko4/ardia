@@ -157,11 +157,12 @@ fn items(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let mut rows = Vec::new();
     let listed = l.items.get(&f.id).cloned().unwrap_or_default();
     let hidden = l.hidden.get(&f.id).cloned().unwrap_or_default();
+    let now = crate::live::now_ms();
     for (shown, item) in listed
         .iter()
         .map(|i| ("listed", i))
         .chain(hidden.iter().map(|i| ("hidden", i)))
-        .filter(|(_, i)| !completed.contains(&i.id))
+        .filter(|(_, i)| !completed.contains(&i.id) && i.github_rest_fresh(now))
     {
         if seen.insert(item.id.clone()) {
             rows.push(json!({ "item": sendable(item), "shown": shown, "unread": unread.contains(&item.id), "completed": null }));
@@ -445,7 +446,7 @@ fn hide(_: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
 fn unhide(_: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let hub = hub()?;
     let f = folder_of(&hub.snapshot(), p.get("folder"))?;
-    hub.update(true, |s| s.unhide(&f.id));
+    hub.update(true, |s| s.unhide(&f.id, crate::live::now_ms()));
     row_now(&f.id)
 }
 
@@ -501,11 +502,8 @@ fn open(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let l = hub.snapshot();
     let f = folder_of(&l, p.get("folder"))?;
     let item_id = p["item"].as_str().unwrap_or_default().to_owned();
-    if l.folder_item(&f.id, &item_id).is_none()
-        && !l
-            .completed
-            .get(&f.id)
-            .is_some_and(|d| d.iter().any(|d| d.item.id == item_id))
+    if l.folder_item(&f.id, &item_id)
+        .is_none_or(|item| !item.github_rest_fresh(crate::live::now_ms()))
     {
         return Err(ControlError::new(
             "no_window",

@@ -320,6 +320,7 @@ pub fn map_bitbucket(pr: &Value, statuses: Option<&Value>) -> Option<LiveItem> {
             deletions: 0,
             changed_files: 0,
             stack: None,
+            github_rest_expires_at: None,
         }),
         doc: None,
     })

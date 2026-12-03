@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     CheckState, LiveError, LiveErrorKind, LiveItem, LiveSourceId, Mergeable, PullRequestCheck,
@@ -200,6 +200,7 @@ pub fn pr_item(raw: &Value, section: Option<PullRequestSection>) -> Option<LiveI
         deletions: number(raw, "deletions"),
         changed_files: number(raw, "changedFiles"),
         stack: None,
+        github_rest_expires_at: None,
     };
     Some(LiveItem {
         id: format!("github:{id}"),
@@ -213,6 +214,43 @@ pub fn pr_item(raw: &Value, section: Option<PullRequestSection>) -> Option<LiveI
         pr: Some(pr),
         doc: None,
     })
+}
+
+pub fn rest_pr_item(raw: &Value) -> Option<LiveItem> {
+    let id = text(raw, "node_id").filter(|id| !id.is_empty())?;
+    if text(raw, "state") != Some("open") || !raw.get("pull_request")?.is_object() {
+        return None;
+    }
+    let repo = url::Url::parse(text(raw, "repository_url")?).ok()?;
+    let mut segments = repo.path_segments()?;
+    let (Some("repos"), Some(owner), Some(name), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return None;
+    };
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    pr_item(
+        &json!({
+            "id": id,
+            "number": raw.get("number")?.as_u64().filter(|n| *n > 0)?,
+            "title": text(raw, "title")?,
+            "url": text(raw, "html_url").filter(|url| !url.is_empty())?,
+            "updatedAt": raw.get("updated_at"),
+            "isDraft": raw.get("draft"),
+            "repository": {"nameWithOwner": format!("{owner}/{name}")},
+            "author": {
+                "login": raw.pointer("/user/login"),
+                "avatarUrl": raw.pointer("/user/avatar_url"),
+            },
+            "comments": {"totalCount": raw.get("comments")},
+        }),
+        None,
+    )
 }
 
 pub fn change_key(listed: &Value) -> Option<String> {
@@ -287,17 +325,35 @@ pub fn blocked_nodes(response: &Value) -> Vec<Value> {
         .map(|errors| {
             errors
                 .iter()
-                .filter(|e| {
-                    let path = e.get("path").and_then(Value::as_array);
-                    text(e, "type") == Some("FORBIDDEN")
-                        && path.is_some_and(|p| {
-                            p.len() == 3 && p.get(1).and_then(Value::as_str) == Some("nodes")
-                        })
-                })
+                .filter(|e| is_blocked_node(e))
                 .cloned()
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn is_blocked_node(error: &Value) -> bool {
+    let path = error.get("path").and_then(Value::as_array);
+    text(error, "type") == Some("FORBIDDEN")
+        && path.is_some_and(|p| p.len() == 3 && p.get(1).and_then(Value::as_str) == Some("nodes"))
+}
+
+const CLASSIC_PAT_REFUSAL: &str = "forbids access via a personal access token (classic)";
+
+pub fn classic_pat_refusal(error: &Value) -> Option<&str> {
+    let message = text(error, "message")?;
+    (text(error, "type") == Some("FORBIDDEN") && message.contains(CLASSIC_PAT_REFUSAL))
+        .then_some(message)
+}
+
+pub fn classic_pat_org(message: &str) -> Option<&str> {
+    let (prefix, _) = message.split_once(CLASSIC_PAT_REFUSAL)?;
+    let prefix = prefix.trim();
+    let org = prefix
+        .strip_prefix('`')
+        .and_then(|name| name.strip_suffix('`'))
+        .unwrap_or(prefix);
+    (!org.is_empty() && org.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(org)
 }
 
 pub fn blocked_link(message: &str) -> Option<String> {
@@ -443,12 +499,17 @@ pub fn with_stacks(items: Vec<LiveItem>) -> Vec<LiveItem> {
     let key = |repo: &str, branch: &str| format!("{repo}:{branch}");
     let mut by_head: HashMap<String, usize> = HashMap::new();
     for (i, it) in items.iter().enumerate() {
-        if let Some(pr) = &it.pr {
+        if let Some(pr) = &it.pr
+            && !pr.head_ref.is_empty()
+        {
             by_head.insert(key(&pr.repo, &pr.head_ref), i);
         }
     }
     let parent = |i: usize| -> Option<usize> {
         let pr = items[i].pr.as_ref()?;
+        if pr.base_ref.is_empty() {
+            return None;
+        }
         by_head.get(&key(&pr.repo, &pr.base_ref)).copied()
     };
     let bottom_of = |i: usize| {
